@@ -12,6 +12,7 @@ import asyncio
 import os
 import sqlite3
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -19,6 +20,10 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 DB_PATH = os.environ.get("SOURCE_DB", "/data/source.db")
+
+# 源身份：首次建库时生成并持久化在 meta 表里。数据卷丢失后空库重建会得到
+# 新的 source_id，使缓存能区分"新源的同号修订"与"旧快照"。
+_SOURCE_ID: str | None = None
 
 # 故障注入状态（进程内即可，编排中只有一个配置源实例）
 _fault_lock = asyncio.Lock()
@@ -30,6 +35,7 @@ _metrics: dict[str, Any] = {
     "fetch_total": 0,
     "fetch_by_revision": {},
     "fault_injected_total": 0,
+    "volume_rebuild_total": 0,
 }
 _metrics_lock = asyncio.Lock()
 
@@ -43,37 +49,76 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def _bootstrap() -> None:
+    """建表并确保源身份存在（幂等；首次建库生成新的 source_id）。"""
+    global _SOURCE_ID
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     conn = _connect()
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS releases (
-            service  TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            nodes    TEXT NOT NULL,
-            published_at REAL NOT NULL,
-            PRIMARY KEY (service, revision)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS releases (
+                service  TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                nodes    TEXT NOT NULL,
+                published_at REAL NOT NULL,
+                PRIMARY KEY (service, revision)
+            )
+            """
         )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS current_rev (
-            service TEXT PRIMARY KEY,
-            revision INTEGER NOT NULL
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS current_rev (
+                service TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL
+            )
+            """
         )
-        """
-    )
-    conn.close()
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        row = conn.execute("SELECT value FROM meta WHERE key='source_id'").fetchone()
+        if row is None:
+            _SOURCE_ID = uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('source_id', ?)", (_SOURCE_ID,)
+            )
+        else:
+            _SOURCE_ID = row["value"]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def source_id() -> str:
+    if _SOURCE_ID is None:
+        _bootstrap()
+    assert _SOURCE_ID is not None
+    return _SOURCE_ID
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    _bootstrap()
     yield
 
 
 app = FastAPI(
     title="配置源 API（config-source）",
-    description="路由配置发布、修订查询与故障模拟。故障只作用于全量配置拉取。",
-    version="1.0.0",
+    description=(
+        "路由配置发布、修订查询与故障模拟。故障只作用于全量配置拉取。"
+        "每个库有持久化的 source_id；空库重建会换新身份。"
+    ),
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -121,12 +166,13 @@ async def publish(req: PublishRequest) -> dict[str, Any]:
     return {
         "service": req.service,
         "revision": next_rev,
+        "source_id": source_id(),
         "nodes": req.nodes,
         "published_at": time.time(),
     }
 
 
-@app.get("/services/{service}/current", summary="查询当前修订（轻量、始终可靠）")
+@app.get("/services/{service}/current", summary="查询当前修订与源身份（轻量、始终可靠）")
 async def current_revision(service: str) -> dict[str, Any]:
     conn = _connect()
     try:
@@ -136,8 +182,16 @@ async def current_revision(service: str) -> dict[str, Any]:
     finally:
         conn.close()
     if row is None:
-        raise HTTPException(status_code=404, detail=f"service '{service}' not found")
-    return {"service": service, "revision": row["revision"]}
+        # 404 也带上源身份：服务尚未在新源发布时，缓存仍能确认已经换源。
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": f"service '{service}' not found",
+                "service": service,
+                "source_id": source_id(),
+            },
+        )
+    return {"service": service, "revision": row["revision"], "source_id": source_id()}
 
 
 @app.get(
@@ -145,6 +199,34 @@ async def current_revision(service: str) -> dict[str, Any]:
     summary="拉取指定修订的全量路由（会被故障注入影响）",
 )
 async def get_revision(service: str, revision: int) -> dict[str, Any]:
+    import json
+
+    # 先在"请求开始时刻"取数并固定响应内容与源身份，再做故障延迟。
+    # 这样 delay 模式模拟的是"旧源已经算好响应、但迟迟才送达"——
+    # 若延迟期间数据卷丢失并重建，迟到的响应仍带旧 source_id，缓存可据
+    # 此识别并拒绝覆盖新源结果。
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT revision, nodes, published_at FROM releases "
+            "WHERE service=? AND revision=?",
+            (service, revision),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"revision {revision} of service '{service}' not found",
+        )
+    payload = {
+        "service": service,
+        "revision": row["revision"],
+        "source_id": source_id(),
+        "nodes": json.loads(row["nodes"]),
+        "published_at": row["published_at"],
+    }
+
     # 故障注入仅作用于全量拉取
     async with _fault_lock:
         mode, delay, code = _fault["mode"], float(_fault["delay"]), int(_fault["code"])
@@ -160,34 +242,12 @@ async def get_revision(service: str, revision: int) -> dict[str, Any]:
     elif mode == "error":
         raise HTTPException(status_code=code, detail=f"injected error {code}")
 
-    import json
-
-    conn = _connect()
-    try:
-        row = conn.execute(
-            "SELECT revision, nodes, published_at FROM releases "
-            "WHERE service=? AND revision=?",
-            (service, revision),
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"revision {revision} of service '{service}' not found",
-        )
-
     async with _metrics_lock:
         _metrics["fetch_total"] += 1
         by_rev = _metrics["fetch_by_revision"].setdefault(service, {})
         by_rev[str(revision)] = by_rev.get(str(revision), 0) + 1
 
-    return {
-        "service": service,
-        "revision": row["revision"],
-        "nodes": json.loads(row["nodes"]),
-        "published_at": row["published_at"],
-    }
+    return payload
 
 
 @app.get("/admin/fault", summary="查看当前故障注入配置")
@@ -211,3 +271,45 @@ async def metrics() -> dict[str, Any]:
         import copy
 
         return copy.deepcopy(_metrics)
+
+
+@app.get("/admin/source_id", summary="查看当前源身份（空库重建后会变化）")
+async def get_source_id() -> dict[str, str]:
+    return {"source_id": source_id()}
+
+
+@app.post(
+    "/admin/simulate_volume_loss",
+    summary="模拟数据卷丢失后空库重建（换新源身份、修订从 1 重新开始）",
+)
+async def simulate_volume_loss() -> dict[str, Any]:
+    """清空 releases/current_rev 并轮换 source_id。
+
+    真实事故里由 `docker volume rm` + 重启完成；此处等价地在原进程内换库，
+    便于 /docs 演示，也便于测试"重建前发起的慢回源跨过换源"这一交错场景
+    （进程重启会打断在途请求，反而无法复现）。
+    """
+    global _SOURCE_ID
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM releases")
+        conn.execute("DELETE FROM current_rev")
+        new_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('source_id', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (new_id,),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    _SOURCE_ID = new_id
+    async with _metrics_lock:
+        _metrics["volume_rebuild_total"] = _metrics.get("volume_rebuild_total", 0) + 1
+    return {"rebuilt": True, "source_id": new_id, "revision_base": 1}
